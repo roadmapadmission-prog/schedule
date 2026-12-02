@@ -582,17 +582,14 @@
     const userDisplayName = document.getElementById('userDisplayName');
 
     if (user) {
-      // ログイン済みの場合
       userDisplayName.textContent = user.displayName || user.email;
       loginCard.style.display = 'none';
       mainContent.style.display = 'flex';
 
-      // 基準日の初期設定とデータの読み込み
       document.getElementById('baseDate').valueAsDate = new Date();
       document.getElementById('manualDate').valueAsDate = new Date();
       loadAllData();
     } else {
-      // 未ログインの場合
       loginCard.style.display = 'block';
       mainContent.style.display = 'none';
     }
@@ -717,7 +714,7 @@
 
   async function manualSaveAllData() {
     await saveAllData();
-    alert("変更をクラウドに保存しました！");
+    alert("変更を保存しました！");
   }
 
   // ★ Firebase Firestore からの読み込み関数（未ログイン時は処理しない）
@@ -1085,6 +1082,50 @@
     });
   }
 
+  function sleep(ms) {
+    return new Promise(resolve => setTimeout(resolve, ms));
+  }
+
+  function safeParseEventsJson(rawText) {
+    const jsonStart = rawText.indexOf('[');
+    if (jsonStart === -1) {
+      throw new Error("AIの回答にJSON配列が見つかりませんでした。");
+    }
+
+    let candidate = rawText.slice(jsonStart).trim();
+    const jsonEnd = candidate.lastIndexOf(']');
+    if (jsonEnd !== -1) {
+      candidate = candidate.slice(0, jsonEnd + 1);
+    }
+
+    try {
+      return JSON.parse(candidate);
+    } catch (firstErr) {
+      // 途中で途切れている場合の簡易補完（末尾の未閉じ引用符・オブジェクト・配列を閉じる）
+      let repaired = candidate;
+      const quoteCount = (repaired.match(/(?<!\\)"/g) || []).length;
+      if (quoteCount % 2 !== 0) {
+        repaired += '"';
+      }
+      repaired = repaired.replace(/,\s*$/, '');
+
+      const openBraces = (repaired.match(/\{/g) || []).length;
+      const closeBraces = (repaired.match(/\}/g) || []).length;
+      for (let i = 0; i < Math.max(0, openBraces - closeBraces); i++) {
+        repaired += '}';
+      }
+
+      repaired = repaired.replace(/,\s*$/, '');
+      const openBrackets = (repaired.match(/\[/g) || []).length;
+      const closeBrackets = (repaired.match(/\]/g) || []).length;
+      for (let i = 0; i < Math.max(0, openBrackets - closeBrackets); i++) {
+        repaired += ']';
+      }
+
+      return JSON.parse(repaired);
+    }
+  }
+
   async function analyzeImagesWithGemini() {
     const apiKey = document.getElementById('apiKeyInput').value.trim();
     const btn = document.getElementById('analyzeBtn');
@@ -1159,44 +1200,79 @@ ${highlightKeywords || '指定なし'}
 `;
 
       const contentsParts = [{ text: promptText }, ...imageParts];
-      const url = `https://generativelanguage.googleapis.com/v1beta/models/gemini-3.6-flash:generateContent?key=${apiKey}`;
-      
-      const response = await fetch(url, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ contents: [{ parts: contentsParts }] })
-      });
+      const candidateModels = ["gemini-2.5-flash", "gemini-3.6-flash"];
+      let data = null;
+      let lastErrorMessage = "";
 
-      const data = await response.json();
+      for (let attempt = 0; attempt < 2; attempt++) {
+        for (const modelName of candidateModels) {
+          btn.innerText = `AIで解析中 (${modelName})...`;
+          const url = `https://generativelanguage.googleapis.com/v1beta/models/${modelName}:generateContent?key=${apiKey}`;
 
-      if (data.error) {
-        alert(`APIエラー: ${data.error.message}`);
-        btn.disabled = false;
-        btn.innerText = `計 ${rawSelectedFiles.length} 枚の画像をAIで解析する`;
+          const response = await fetch(url, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({
+              contents: [{ parts: contentsParts }],
+              generationConfig: {
+                responseMimeType: "application/json"
+              }
+            })
+          });
+
+          const jsonData = await response.json();
+
+          if (!jsonData.error) {
+            data = jsonData;
+            break;
+          }
+
+          lastErrorMessage = jsonData.error.message || "不明なAPIエラー";
+          const isHighDemand =
+            lastErrorMessage.toLowerCase().includes("high demand") ||
+            lastErrorMessage.toLowerCase().includes("overloaded") ||
+            response.status === 503 ||
+            response.status === 429;
+
+          if (!isHighDemand) {
+            break;
+          }
+        }
+
+        if (data || !lastErrorMessage.toLowerCase().includes("high demand")) {
+          break;
+        }
+
+        if (attempt === 0) {
+          btn.innerText = `サーバー混雑中のため再試行待機中...`;
+          await sleep(1500);
+        }
+      }
+
+      if (!data) {
+        alert(`APIエラー: ${lastErrorMessage}`);
         return;
       }
 
       if (!data.candidates || !data.candidates[0]?.content?.parts?.[0]?.text) {
         alert("AIからの応答を取得できませんでした。再度お試しください。");
-        btn.disabled = false;
-        btn.innerText = `計 ${rawSelectedFiles.length} 枚の画像をAIで解析する`;
         return;
       }
 
       const rawText = data.candidates[0].content.parts[0].text;
-      const jsonStart = rawText.indexOf('[');
-      const jsonEnd = rawText.lastIndexOf(']');
-
-      if (jsonStart === -1 || jsonEnd === -1 || jsonEnd <= jsonStart) {
+      let newEvents;
+      try {
+        newEvents = safeParseEventsJson(rawText);
+      } catch (parseErr) {
         console.error("AIからの生レスポンス:", rawText);
-        alert("AIからの回答から予定データを読み取れませんでした。もう一度送信してみてください。");
-        btn.disabled = false;
-        btn.innerText = `計 ${rawSelectedFiles.length} 枚の画像をAIで解析する`;
+        alert("AIからの回答が途中で切れるなどして読み取れませんでした。画像枚数を減らすか、もう一度お試しください。");
         return;
       }
 
-      const cleanJsonStr = rawText.substring(jsonStart, jsonEnd + 1);
-      const newEvents = JSON.parse(cleanJsonStr);
+      if (!Array.isArray(newEvents)) {
+        alert("AIからの回答形式が想定と異なりました。もう一度お試しください。");
+        return;
+      }
 
       saveParsedImageHistory(targetFiles);
 
